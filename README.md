@@ -124,3 +124,5 @@ MIT. See [LICENSE](LICENSE).
 ## Next step
 
 If you want help fixing or writing structured data, [Marketing Skills](https://marketing-skills.com) by Corey Haines includes SEO and schema skills for AI agents.
+
+[Magister](https://magistermarketing.com/) is a marketing agent platform that gives AI agents marketing context and tools.
