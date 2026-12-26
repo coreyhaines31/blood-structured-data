@@ -1,0 +1,35 @@
+namespace sdcheck
+
+test "scan finds every JSON-LD block with its starting line" {
+    let h = "<html>\n<head>\n<script type=\"application/ld+json\">{\"a\":1}</script>\n<script>var x = '<script type=\"application/ld+json\">';</script>\n<SCRIPT TYPE='Application/LD+JSON; charset=utf-8'>\n{\"b\":2}\n</Script>\n</head></html>"
+    let page = scan(h)
+    assert page.scripts.len() == 2
+    assert page.scripts[0].line == 3
+    assert page.scripts[0].text == "{\"a\":1}"
+    assert page.scripts[1].line == 5
+    assert page.scripts[1].text == "\n{\"b\":2}\n"
+}
+
+test "scan skips JSON-LD inside comments" {
+    let page = scan("<!-- <script type=\"application/ld+json\">{}</script> --><p>hi</p>")
+    assert page.scripts.len() == 0
+}
+
+test "scan reads canonical links and Open Graph tags with any quoting" {
+    let h = "<link rel=\"alternate canonical\" href=\" https://example.com/a?x=1&amp;y=2 \"><link rel=stylesheet href=/s.css><meta property='og:title' content='Tom &amp; Jerry'><meta name=\"OG:Image\" content=https://example.com/i.png /><meta name=\"description\" content=\"x\">"
+    let page = scan(h)
+    assert page.canonicals == ["https://example.com/a?x=1&y=2"]
+    assert page.og.len() == 2
+    assert page.og[0] == Meta { key: "og:title", content: "Tom & Jerry" }
+    assert page.og[1] == Meta { key: "og:image", content: "https://example.com/i.png" }
+}
+
+test "scan survives truncated markup" {
+    let page = scan("<script type=\"application/ld+json\">{\"a\":")
+    assert page.scripts.len() == 1
+    assert page.scripts[0].text == "{\"a\":"
+    let page2 = scan("<meta property=\"og:title")
+    assert page2.og.len() == 1
+    assert scan("<").scripts.len() == 0
+    assert scan("<a = = >").scripts.len() == 0
+}
