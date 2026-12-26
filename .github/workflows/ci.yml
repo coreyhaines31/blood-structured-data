@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the pinned Blood version
+        id: blood
+        run: |
+          version=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Clang
+        run: |
+          if ! command -v clang >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+      - name: Install Blood ${{ steps.blood.outputs.version }}
+        env:
+          BLOOD_VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version
+          python3 --version
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build -o sdcheck
+
+      - name: End-to-end tests
+        run: sh tests/e2e.sh ./sdcheck
