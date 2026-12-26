@@ -1,0 +1,107 @@
+namespace sdcheck
+
+priv fn fixture(name: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "fixtures/$name"
+    analyze(path, std.sys.Fs.read_text(path)?)
+}
+
+priv fn lines_with(text: str, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        if l.contains(needle) { out.push(l.trim()) }
+    }
+    out
+}
+
+test "a complete article page passes" {
+    provide { std.sys.Host } {
+        let r = fixture("article.html")?
+        assert r.ok && r.exit_code() == 0
+        assert r.errors == 0 && r.warnings == 0
+        assert r.blocks.len() == 2
+        assert r.blocks[0].line == 11
+        assert r.canonical == ["https://example.test/blog/checker"]
+        assert r.open_graph.len() == 4
+        assert r.page.is_empty()
+    }
+}
+
+test "a @graph page passes with warnings for its Organization" {
+    provide { std.sys.Host } {
+        let r = fixture("graph.html")?
+        assert r.ok && r.errors == 0 && r.warnings == 2
+        assert r.blocks.len() == 1 && r.blocks[0].line == 7
+        let e = r.blocks[0].entities
+        assert e.len() == 4
+        assert e[0].path == "@graph[0]" && e[0].types == ["WebSite"] && e[0].findings.is_empty()
+        assert e[1].findings == [
+            Finding { level: WARNING, message: "Organization: missing recommended \"logo\"" },
+            Finding { level: WARNING, message: "Organization: missing recommended \"sameAs\"" },
+        ]
+        assert e[2].types == ["BreadcrumbList"] && e[2].findings.is_empty()
+        assert e[3].types == ["FAQPage"] && e[3].findings.is_empty()
+        assert r.page == [Finding { level: INFO, message: "Open Graph is missing og:type, og:image, og:url" }]
+    }
+}
+
+test "missing required fields fail the page" {
+    provide { std.sys.Host } {
+        let r = fixture("missing-fields.html")?
+        assert !r.ok && r.exit_code() == 1
+        assert r.errors == 2 && r.warnings == 9
+        let text = r.text()
+        assert lines_with(text, "error    ") == [
+            "error    Product offers[0]: missing required one of \"priceCurrency\", \"priceSpecification\"",
+            "error    LocalBusiness: missing required \"address\"",
+        ]
+        assert text.contains("\nFAIL: 2 JSON-LD blocks, 2 entities, 2 errors, 9 warnings\n")
+    }
+}
+
+test "invalid JSON in one block fails the page and names the line" {
+    provide { std.sys.Host } {
+        let r = fixture("invalid-json.html")?
+        assert !r.ok && r.errors == 1
+        assert !r.blocks[0].valid_json && r.blocks[1].valid_json
+        assert r.blocks[0].findings == [Finding { level: ERROR, message: "invalid JSON at line 11, column 1: expected a quoted string" }]
+        assert r.blocks[1].entities[0].types == ["Organization"]
+    }
+}
+
+test "a wrong @context and a missing @type are errors" {
+    provide { std.sys.Host } {
+        let r = fixture("bad-context.html")?
+        assert r.errors == 3
+        assert r.blocks[0].findings == [Finding { level: ERROR, message: "unexpected @context \"https://schema.example/\": expected \"https://schema.org\"" }]
+        assert r.blocks[0].entities[0].findings.is_empty()
+        assert r.blocks[1].findings == [Finding { level: ERROR, message: "missing @context" }]
+        assert r.blocks[1].entities[0].findings == [Finding { level: ERROR, message: "missing @type" }]
+    }
+}
+
+test "a page without JSON-LD fails and still reports canonical and Open Graph" {
+    provide { std.sys.Host } {
+        let r = fixture("no-jsonld.html")?
+        assert !r.ok && r.blocks.is_empty()
+        assert r.errors == 1 && r.warnings == 1
+        assert r.canonical == ["https://plain.test/a", "https://plain.test/b"]
+        assert r.page == [
+            Finding { level: ERROR, message: "no JSON-LD found: the page has no <script type=\"application/ld+json\"> block" },
+            Finding { level: WARNING, message: "2 canonical links; a page should have one" },
+            Finding { level: INFO, message: "Open Graph is missing og:type, og:image, og:url" },
+        ]
+    }
+}
+
+test "the JSON report decodes back to the same report" {
+    provide { std.sys.Host } {
+        let r = fixture("missing-fields.html")?
+        let json = r.json()
+        let back = std.json.decode<Report>(json)?
+        assert back == r
+        let v = std.json.Value.parse(json)?
+        assert v.get("ok")?.as_bool() == .Some(false)
+        assert v.get("errors")?.as_u64() == .Some(2)
+        assert v.get("blocks")?.at(0)?.get("entities")?.at(0)?.get("types")?.at(0)?.as_str() == .Some("Product")
+    }
+}

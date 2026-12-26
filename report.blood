@@ -1,0 +1,146 @@
+/// Builds the report for one page and renders it as text or JSON.
+namespace sdcheck
+
+/// The Open Graph properties sdcheck expects on a page that has any Open Graph tags.
+pub const BASIC_OPEN_GRAPH: [str; 4] = ["og:title", "og:type", "og:image", "og:url"]
+
+/// Everything sdcheck found on one page.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    /// The file path or URL that was checked.
+    pub source: str,
+    /// `true` when the page has JSON-LD and no errors.
+    pub ok: bool,
+    pub errors: u64,
+    pub warnings: u64,
+    pub blocks: Vec<Block>,
+    /// Findings about the page as a whole: missing JSON-LD, canonical links, Open Graph.
+    pub page: Vec<Finding>,
+    pub canonical: Vec<str>,
+    pub open_graph: Vec<Meta>,
+}
+
+priv fn count(fs: Vec<Finding>, level: str) -> u64 {
+    let n: u64 = 0
+    for f in fs {
+        if f.level == level { n += 1 }
+    }
+    n
+}
+
+priv fn page_findings(page: Page) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if page.scripts.is_empty() {
+        out.push(Finding { level: ERROR, message: "no JSON-LD found: the page has no <script type=\"application/ld+json\"> block" })
+    }
+    if page.canonicals.is_empty() {
+        out.push(Finding { level: INFO, message: "no canonical link" })
+    } else if page.canonicals.len() > 1 {
+        out.push(Finding { level: WARNING, message: "${page.canonicals.len()} canonical links; a page should have one" })
+    }
+    for c in page.canonicals {
+        if c.is_empty() { out.push(Finding { level: WARNING, message: "a canonical link has an empty href" }) }
+    }
+    if page.og.is_empty() {
+        out.push(Finding { level: INFO, message: "no Open Graph tags" })
+    } else {
+        let missing: Vec<str> = []
+        for key in BASIC_OPEN_GRAPH {
+            let found = false
+            for m in page.og {
+                if m.key == key && !m.content.is_empty() { found = true }
+            }
+            if !found { missing.push(key.clone()) }
+        }
+        if !missing.is_empty() {
+            out.push(Finding { level: INFO, message: "Open Graph is missing ${std.text.join(missing, ", ")}" })
+        }
+    }
+    out
+}
+
+/// Checks the page `h`, read from `source`.
+pub fn analyze(source: str, h: str) -> Report {
+    let page = scan(h)
+    let blocks: Vec<Block> = []
+    for i in 0..page.scripts.len() {
+        let s = page.scripts[i]
+        blocks.push(check_block(i + 1, s.line, s.text))
+    }
+    let notes = page_findings(page)
+    let errors = count(notes, ERROR)
+    let warnings = count(notes, WARNING)
+    for b in blocks {
+        errors += count(b.findings, ERROR)
+        warnings += count(b.findings, WARNING)
+        for e in b.entities {
+            errors += count(e.findings, ERROR)
+            warnings += count(e.findings, WARNING)
+        }
+    }
+    Report {
+        source: source.clone(),
+        ok: errors == 0 && !blocks.is_empty(),
+        errors,
+        warnings,
+        blocks,
+        page: notes,
+        canonical: page.canonicals.clone(),
+        open_graph: page.og.clone(),
+    }
+}
+
+/// The process exit status for `r`: 0 when it passed, 1 when structured data is missing or invalid.
+pub fn Report.exit_code(r: Report) -> u8 {
+    if r.ok { 0 } else { 1 }
+}
+
+priv fn push_findings(mut out: str, fs: Vec<Finding>, indent: str) {
+    for f in fs {
+        let label = if f.level == ERROR { "error  " } else if f.level == WARNING { "warning" } else { "info   " }
+        out.push("$indent$label  ${f.message}\n")
+    }
+}
+
+/// `s` followed by spaces up to `width` bytes, and at least one space.
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    out.push(std.text.repeat(" ", if s.len() < width { width - s.len() } else { 1 }))
+    out
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+/// `r` as a readable report.
+pub fn Report.text(r: Report) -> str {
+    let out = "sdcheck: ${r.source}\n"
+    let entities: u64 = 0
+    for b in r.blocks {
+        out.push("\nJSON-LD block ${b.index} (line ${b.line})\n")
+        push_findings(mut out, b.findings, "  ")
+        for e in b.entities {
+            entities += 1
+            let types = if e.types.is_empty() { "(no @type)" } else { std.text.join(e.types, ", ") }
+            let at = if e.path.is_empty() { "" } else { " at ${e.path}" }
+            let status = if e.findings.is_empty() { ": ok" } else { "" }
+            out.push("  $types$at$status\n")
+            push_findings(mut out, e.findings, "    ")
+        }
+    }
+    out.push("\nPage\n")
+    for c in r.canonical { out.push("  ${pad("canonical", 16)}$c\n") }
+    for m in r.open_graph { out.push("  ${pad(m.key, 16)}${m.content}\n") }
+    push_findings(mut out, r.page, "  ")
+    let verdict = if r.ok { "PASS" } else { "FAIL" }
+    out.push("\n$verdict: ${plural(r.blocks.len(), "JSON-LD block", "JSON-LD blocks")}, ${plural(entities, "entity", "entities")}, ${plural(r.errors, "error", "errors")}, ${plural(r.warnings, "warning", "warnings")}\n")
+    out
+}
+
+/// `r` as pretty-printed JSON, ending in a newline.
+pub fn Report.json(r: Report) -> str {
+    let out = std.json.encode_pretty(r)
+    out.push("\n")
+    out
+}

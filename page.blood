@@ -11,7 +11,7 @@ pub struct Script {
 }
 
 /// One `<meta property="og:..." content="...">` tag, or the same with `name=`.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Meta {
     pub key: str,
     pub content: str,
