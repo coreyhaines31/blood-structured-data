@@ -1,0 +1,139 @@
+namespace sdcheck
+
+priv fn messages(fs: Vec<Finding>, level: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fs {
+        if f.level == level { out.push(f.message.clone()) }
+    }
+    out
+}
+
+test "a complete Organization has no findings" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "Organization", "name": "Acme", "url": "https://acme.test", "logo": "https://acme.test/l.png", "sameAs": ["https://x.test/acme"]}"#)
+    assert b.valid_json
+    assert b.findings.len() == 0
+    assert b.entities.len() == 1
+    assert b.entities[0].types == ["Organization"]
+    assert b.entities[0].findings.len() == 0
+}
+
+priv fn all_messages(b: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in b.findings { out.push("${f.level}: ${f.message}") }
+    for e in b.entities {
+        for f in e.findings { out.push("${f.level}: ${f.message}") }
+    }
+    out
+}
+
+test "invalid JSON names the page line and column" {
+    let b = check_block(1, 10, "{\n  \"@type\": \"Thing\",,\n}")
+    assert !b.valid_json
+    assert b.entities.len() == 0
+    assert all_messages(b) == ["error: invalid JSON at line 11, column 20: expected a quoted string"]
+}
+
+test "empty blocks and non-object roots are errors" {
+    assert all_messages(check_block(1, 1, "  \n ")) == ["error: empty JSON-LD block"]
+    assert all_messages(check_block(1, 1, "\"hi\"")) == ["error: JSON-LD block must be an object or a list of objects"]
+    assert all_messages(check_block(1, 1, "[]")) == ["error: JSON-LD block is an empty list"]
+}
+
+test "@context must name schema.org" {
+    let org = r#""@type": "Organization", "name": "A", "url": "u", "logo": "l", "sameAs": "s""#
+    assert all_messages(check_block(1, 1, "{$org}")) == ["error: missing @context"]
+    assert all_messages(check_block(1, 1, "{\"@context\": \"https://example.com/\", $org}")) == ["error: unexpected @context \"https://example.com/\": expected \"https://schema.org\""]
+    assert all_messages(check_block(1, 1, "{\"@context\": \"http://Schema.org/\", $org}")).is_empty()
+    assert all_messages(check_block(1, 1, "{\"@context\": [\"https://schema.org\", {\"x\": \"y\"}], $org}")).is_empty()
+    assert all_messages(check_block(1, 1, "{\"@context\": {\"@vocab\": \"https://schema.org/\"}, $org}")).is_empty()
+    assert all_messages(check_block(1, 1, "{\"@context\": 5, $org}")) == ["error: unexpected @context 5: expected \"https://schema.org\""]
+}
+
+test "@type must be present and be text" {
+    let ctx = r#""@context": "https://schema.org""#
+    assert all_messages(check_block(1, 1, "{$ctx, \"name\": \"A\"}")) == ["error: missing @type"]
+    assert all_messages(check_block(1, 1, "{$ctx, \"@type\": \"\"}")) == ["error: missing @type"]
+    assert all_messages(check_block(1, 1, "{$ctx, \"@type\": 3}")) == ["error: @type must be a string or a list of strings"]
+}
+
+test "@graph items inherit @context and are checked one by one" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@graph": [
+        {"@type": "WebSite", "name": "Acme", "url": "https://acme.test"},
+        {"@id": "urn:x:nothing"},
+        {"@type": "Product", "name": "Kettle"}
+    ]}"#)
+    assert b.findings.is_empty()
+    assert b.entities.len() == 3
+    assert b.entities[0].path == "@graph[0]" && b.entities[0].findings.is_empty()
+    assert messages(b.entities[1].findings, ERROR) == ["@graph[1]: missing @type"]
+    assert b.entities[2].path == "@graph[2]"
+    assert messages(b.entities[2].findings, ERROR) == ["Product: missing required one of \"offers\", \"review\", \"aggregateRating\""]
+}
+
+test "a root list needs @context on every item" {
+    let b = check_block(1, 1, r#"[
+        {"@context": "https://schema.org", "@type": "WebSite", "name": "A", "url": "u"},
+        {"@type": "WebSite", "name": "B", "url": "v"}
+    ]"#)
+    assert all_messages(b) == ["error: [1]: missing @context"]
+    assert b.entities[1].path == "[1]"
+}
+
+test "Product offers need a price and a currency" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "Product", "name": "Kettle", "image": "k.png",
+        "description": "Boils water", "brand": {"@type": "Brand", "name": "Acme"}, "gtin13": "0123456789012",
+        "offers": [{"@type": "Offer", "price": "20.00", "priceCurrency": "USD", "availability": "https://schema.org/InStock"},
+                   {"@type": "Offer", "price": 0}]}"#)
+    assert all_messages(b) == [
+        "error: Product offers[1]: missing required one of \"priceCurrency\", \"priceSpecification\"",
+        "warning: Product offers[1]: missing recommended \"availability\"",
+    ]
+}
+
+test "a Product with only a review needs no offers" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "Product", "name": "Kettle", "review": {"@type": "Review"}}"#)
+    assert messages(b.entities[0].findings, ERROR).is_empty()
+    assert messages(b.entities[0].findings, WARNING).len() == 4
+}
+
+test "Article and BlogPosting need a headline; empty values count as missing" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": ["https://schema.org/BlogPosting", "Thing"], "headline": "  ", "author": [], "image": "a.png", "datePublished": "2026-01-02", "dateModified": "2026-01-03", "publisher": {"@type": "Organization", "name": "A"}}"#)
+    assert b.entities[0].types == ["BlogPosting", "Thing"]
+    assert all_messages(b) == [
+        "error: BlogPosting: missing required \"headline\"",
+        "warning: BlogPosting: missing recommended \"author\"",
+        "info: Thing is not a type sdcheck has field rules for; only @context and @type were checked",
+    ]
+}
+
+test "FAQPage questions need a name and an answer with text" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [
+        {"@type": "Question", "name": "Why?", "acceptedAnswer": {"@type": "Answer", "text": "Because."}},
+        {"@type": "Question", "name": "How?", "acceptedAnswer": {"@type": "Answer"}},
+        {"@type": "Answer", "text": "stray"}
+    ]}"#)
+    assert all_messages(b) == [
+        "error: FAQPage mainEntity[1] acceptedAnswer: missing required \"text\"",
+        "error: FAQPage mainEntity[2]: expected an object with \"@type\": \"Question\"",
+    ]
+}
+
+test "BreadcrumbList items need position, name and item, except the last item" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [
+        {"@type": "ListItem", "position": 1, "item": {"@id": "https://a.test/", "name": "Home"}},
+        {"@type": "ListItem", "position": 2, "name": "Docs"},
+        {"@type": "ListItem", "name": "Page"}
+    ]}"#)
+    assert all_messages(b) == [
+        "error: BreadcrumbList itemListElement[1]: missing required \"item\"",
+        "error: BreadcrumbList itemListElement[2]: missing required \"position\"",
+    ]
+}
+
+test "LocalBusiness needs a name and an address" {
+    let b = check_block(1, 1, r#"{"@context": "https://schema.org", "@type": "LocalBusiness", "name": "Cafe", "telephone": "555", "url": "u", "image": "i", "geo": {"latitude": 1}, "openingHours": "Mo-Fr 09:00-17:00"}"#)
+    assert all_messages(b) == [
+        "error: LocalBusiness: missing required \"address\"",
+        "warning: LocalBusiness: missing recommended \"priceRange\"",
+    ]
+}

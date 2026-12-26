@@ -1,0 +1,52 @@
+namespace sdcheck
+
+test "parse_args reads one target and --json" {
+    assert parse_args(["page.html"]) == Command.Check { target: "page.html", json: false }
+    assert parse_args(["--json", "https://a.test/"]) == Command.Check { target: "https://a.test/", json: true }
+    assert parse_args(["x", "--help"]) == Command.Help
+    assert parse_args(["--version"]) == Command.Version
+    assert parse_args([]) == Command.Usage { problem: "give a file or URL to check" }
+    assert parse_args(["a", "b"]) == Command.Usage { problem: "give one file or URL" }
+    assert parse_args(["--xml", "a"]) == Command.Usage { problem: "unknown option --xml" }
+}
+
+test "is_url only takes http and https" {
+    assert is_url("https://a.test/") && is_url("HTTP://a.test/")
+    assert !is_url("httpdocs/index.html") && !is_url("ftp://a.test/")
+}
+
+test "run checks a file and exits by the result" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.write_text("good.html", r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"A","url":"https://a.test/"}</script>"#)?
+        std.sys.write_text("bad.html", "<p>nothing here</p>")?
+        assert run(["good.html"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\nPASS: 1 JSON-LD block, 1 entity, 0 errors, 0 warnings\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--json", "bad.html"]) == 1
+        let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert v.get("ok")?.as_bool() == .Some(false)
+        assert v.get("source")?.as_str() == .Some("bad.html")
+    }
+}
+
+test "run exits 2 when the page cannot be read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        assert run(["missing.html"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("sdcheck: could not read missing.html")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert run([]) == 2
+    }
+}
+
+test "run fetches a URL" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/post", 200, r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article"}</script>"#)
+        http.ClientStubCtrl.on_get("/gone", 404, "not found")
+        assert run(["https://site.test/post"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("sdcheck: https://site.test/post\n")
+        assert out.contains("error    Article: missing required \"headline\"")
+        assert run(["https://site.test/gone"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("sdcheck: could not fetch https://site.test/gone")
+    }
+}

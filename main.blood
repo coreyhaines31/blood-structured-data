@@ -1,0 +1,122 @@
+/// The `sdcheck` command: reads one page from a file or URL and prints its report.
+namespace sdcheck
+
+pub const VERSION: str = "0.1.0"
+
+/// The largest page sdcheck reads, from a file or a URL.
+pub const MAX_PAGE_BYTES: u64 = 10 * 1024 * 1024
+
+pub const USAGE: str = """
+    usage: sdcheck [--json] <file-or-url>
+
+    Checks the JSON-LD structured data on one HTML page.
+
+      <file-or-url>  a local HTML file, or an http:// or https:// URL
+      --json         print the report as JSON instead of text
+      --help         print this help
+      --version      print the version
+
+    Exit status: 0 when the page has JSON-LD and no errors, 1 when structured
+    data is missing or invalid, 2 when the page could not be read.
+
+    """
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum Command {
+    Check { target: str, json: bool },
+    Help,
+    Version,
+    Usage { problem: str },
+}
+
+pub fn parse_args(args: Vec<str>) -> Command {
+    let json = false
+    let target: Option<str> = .None
+    for a in args {
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "--version" { return .Version }
+        if a == "--json" {
+            json = true
+        } else if a.starts_with("-") && a != "-" {
+            return .Usage { problem: "unknown option $a" }
+        } else if target.is_some() {
+            return .Usage { problem: "give one file or URL" }
+        } else {
+            target = .Some(a.clone())
+        }
+    }
+    let .Some(t) = target else { return .Usage { problem: "give a file or URL to check" } }
+    .Check { target: t, json }
+}
+
+pub fn is_url(target: str) -> bool {
+    let lower = std.text.ascii_lower_str(target)
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Fetches `url`, following up to 10 redirects, and returns the body as text.
+pub fn fetch(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 30_000 })
+        .with_max_response_bytes(MAX_PAGE_BYTES)
+    let resp = http.execute_with_redirects(req, http.RedirectConfig {})?.filter_status_ok()?
+    std.text.from_utf8_lossy(resp.body)
+}
+
+/// Reads the page at `target`, or returns why it could not.
+pub fn load(target: str) -> Result<str, str> needs { std.sys.Fs, http.Client } {
+    if is_url(target) {
+        try { .Ok(fetch(target)?) } catch {
+            e => .Err("could not fetch $target: ${e.describe()}"),
+        }
+    } else {
+        try {
+            let bytes = std.sys.Fs.read(target)?
+            if bytes.len() > MAX_PAGE_BYTES { return .Err("$target is larger than $MAX_PAGE_BYTES bytes") }
+            .Ok(std.text.from_utf8_lossy(bytes))
+        } catch {
+            e => .Err("could not read $target: $e"),
+        }
+    }
+}
+
+/// Runs the command for `args` and returns the exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    match parse_args(args) {
+        .Help => {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out("sdcheck $VERSION\n") ?? ()
+            0
+        },
+        .Usage { problem } => {
+            std.sys.Stdio.eprintln("sdcheck: $problem")
+            std.sys.Stdio.eprintln("run `sdcheck --help` for usage")
+            2
+        },
+        .Check { target, json } => {
+            let page = match load(target) {
+                .Ok(text) => text,
+                .Err(problem) => {
+                    std.sys.Stdio.eprintln("sdcheck: $problem")
+                    return 2
+                },
+            }
+            let report = analyze(target, page)
+            let out = if json { report.json() } else { report.text() }
+            std.sys.Stdio.write_out(out) ?? ()
+            report.exit_code()
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+        run(args)
+    }
+}

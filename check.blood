@@ -1,0 +1,325 @@
+/// Checks JSON-LD blocks: JSON syntax, `@context`, `@type`, and the common required and
+/// recommended fields for eight schema.org types. This is not full schema.org validation: it
+/// never checks value types, enumerations, or properties outside the lists in `rule`.
+namespace sdcheck
+
+pub const ERROR: str = "error"
+pub const WARNING: str = "warning"
+pub const INFO: str = "info"
+
+/// One problem or note.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub level: str,
+    pub message: str,
+}
+
+/// One top-level entity in a block: the block's root object, an item of a root array, or an
+/// item of `@graph`. `path` locates it inside the block, such as `@graph[1]` (empty for the root).
+@derive(Eq, Show, std.Json)
+pub struct Entity {
+    pub path: str,
+    pub types: Vec<str>,
+    pub findings: Vec<Finding>,
+}
+
+/// One JSON-LD block and what was found in it.
+@derive(Eq, Show, std.Json)
+pub struct Block {
+    pub index: u64,
+    pub line: u64,
+    pub valid_json: bool,
+    pub findings: Vec<Finding>,
+    pub entities: Vec<Entity>,
+}
+
+/// The fields sdcheck checks on one type. Each entry names one field, or alternatives joined
+/// by `|`, any one of which is enough.
+priv struct Rule {
+    required: Vec<str>,
+    recommended: Vec<str>,
+}
+
+/// The types sdcheck has field rules for, in the order the README lists them.
+pub const CHECKED_TYPES: [str; 8] = ["Article", "BlogPosting", "Product", "Organization", "WebSite", "FAQPage", "BreadcrumbList", "LocalBusiness"]
+
+priv fn rule(t: str) -> Option<Rule> {
+    if t == "Article" || t == "BlogPosting" {
+        .Some(Rule { required: ["headline"], recommended: ["image", "author", "datePublished", "dateModified", "publisher"] })
+    } else if t == "Product" {
+        .Some(Rule { required: ["name", "offers|review|aggregateRating"], recommended: ["image", "description", "brand", "sku|gtin|gtin8|gtin12|gtin13|gtin14|mpn"] })
+    } else if t == "Organization" {
+        .Some(Rule { required: ["name"], recommended: ["url", "logo", "sameAs"] })
+    } else if t == "WebSite" {
+        .Some(Rule { required: ["name", "url"], recommended: [] })
+    } else if t == "FAQPage" {
+        .Some(Rule { required: ["mainEntity"], recommended: [] })
+    } else if t == "BreadcrumbList" {
+        .Some(Rule { required: ["itemListElement"], recommended: [] })
+    } else if t == "LocalBusiness" {
+        .Some(Rule { required: ["name", "address"], recommended: ["telephone", "url", "image", "geo", "openingHoursSpecification|openingHours", "priceRange"] })
+    } else {
+        .None
+    }
+}
+
+priv fn add(mut out: Vec<Finding>, level: str, message: str) {
+    for f in out {
+        if f.level == level && f.message == message { return }
+    }
+    out.push(Finding { level: level.clone(), message: message.clone() })
+}
+
+/// Whether `v` holds a usable value: not null, and not an empty string, list or object.
+priv fn is_filled(v: std.json.Value) -> bool {
+    match v.kind() {
+        .Null => false,
+        .Str => (v.as_str() ?? "").trim() != "",
+        .Array | .Object => v.len() > 0,
+        .Bool | .Number => true,
+    }
+}
+
+priv fn has_field(node: std.json.Value, name: str) -> bool {
+    if node.get_view(name) is .Some(v) { is_filled(v) } else { false }
+}
+
+/// Whether `node` has `spec`: one field name, or alternatives joined by `|`.
+priv fn has_any(node: std.json.Value, spec: str) -> bool {
+    for name in spec.split("|") {
+        if has_field(node, name) { return true }
+    }
+    false
+}
+
+priv fn describe(spec: str) -> str {
+    let names = spec.split("|")
+    if names.len() == 1 { return "\"$spec\"" }
+    let quoted: Vec<str> = []
+    for name in names { quoted.push("\"$name\"") }
+    "one of ${std.text.join(quoted, ", ")}"
+}
+
+priv fn need(node: std.json.Value, spec: str, what: str, level: str, mut out: Vec<Finding>) {
+    if !has_any(node, spec) {
+        let kind = if level == ERROR { "required" } else { "recommended" }
+        add(mut out, level, "$what: missing $kind ${describe(spec)}")
+    }
+}
+
+/// `@type` names with a schema.org prefix removed: `https://schema.org/Product` is `Product`.
+priv fn short_type(t: str) -> str {
+    let s = t.trim()
+    for prefix in ["https://schema.org/", "http://schema.org/", "schema:"] {
+        if s.starts_with(prefix) { return s[prefix.len()..].clone() }
+    }
+    s
+}
+
+/// The `@type` names of `node`, or `.None` when `@type` is not a string or list of strings.
+priv fn types_of(node: std.json.Value) -> Option<Vec<str>> {
+    let .Some(t) = node.get_view("@type") else { return .Some([]) }
+    if t.as_str() is .Some(s) {
+        if s.trim() == "" { return .Some([]) }
+        return .Some([short_type(s)])
+    }
+    if !t.is_array() { return .None }
+    let names: Vec<str> = []
+    for i in 0..t.len() {
+        let .Some(item) = t.at_view(i) else { return .None }
+        let .Some(s) = item.as_str() else { return .None }
+        if s.trim() != "" { names.push(short_type(s)) }
+    }
+    .Some(names)
+}
+
+priv fn has_type(node: std.json.Value, want: str) -> bool {
+    for t in types_of(node) ?? [] {
+        if t == want { return true }
+    }
+    false
+}
+
+/// The items of a field that may be one object or a list of them.
+priv fn items_of(node: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let .Some(v) = node.get_view(name) else { return [] }
+    if v.is_array() {
+        let items: Vec<std.json.Value> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) { items.push(item.to_owned()) }
+        }
+        items
+    } else {
+        [v.to_owned()]
+    }
+}
+
+priv fn check_offers(node: std.json.Value, mut out: Vec<Finding>) {
+    let offers = items_of(node, "offers")
+    for i in 0..offers.len() {
+        let offer = offers[i]
+        let what = "Product offers[$i]"
+        if !offer.is_object() {
+            add(mut out, ERROR, "$what: expected an Offer object")
+            continue
+        }
+        need(offer, "price|lowPrice|priceSpecification", what, ERROR, mut out)
+        need(offer, "priceCurrency|priceSpecification", what, ERROR, mut out)
+        need(offer, "availability", what, WARNING, mut out)
+    }
+}
+
+priv fn check_faq(node: std.json.Value, mut out: Vec<Finding>) {
+    let questions = items_of(node, "mainEntity")
+    for i in 0..questions.len() {
+        let q = questions[i]
+        let what = "FAQPage mainEntity[$i]"
+        if !q.is_object() || !has_type(q, "Question") {
+            add(mut out, ERROR, "$what: expected an object with \"@type\": \"Question\"")
+            continue
+        }
+        need(q, "name", what, ERROR, mut out)
+        need(q, "acceptedAnswer", what, ERROR, mut out)
+        for answer in items_of(q, "acceptedAnswer") {
+            if answer.is_object() {
+                need(answer, "text", "$what acceptedAnswer", ERROR, mut out)
+            } else {
+                add(mut out, ERROR, "$what: acceptedAnswer should be an Answer object with \"text\"")
+            }
+        }
+    }
+}
+
+priv fn check_breadcrumbs(node: std.json.Value, mut out: Vec<Finding>) {
+    let items = items_of(node, "itemListElement")
+    for i in 0..items.len() {
+        let it = items[i]
+        let what = "BreadcrumbList itemListElement[$i]"
+        if !it.is_object() {
+            add(mut out, ERROR, "$what: expected a ListItem object")
+            continue
+        }
+        need(it, "position", what, ERROR, mut out)
+        let named = has_field(it, "name") || (it.get_view("item") is .Some(target) && target.is_object() && has_field(target, "name"))
+        if !named { add(mut out, ERROR, "$what: missing required \"name\"") }
+        // The last crumb may leave out `item`: it is the current page.
+        if i + 1 < items.len() { need(it, "item", what, ERROR, mut out) }
+    }
+}
+
+/// Checks the fields of one entity that has the type `t`.
+priv fn check_fields(node: std.json.Value, t: str, mut out: Vec<Finding>) -> bool {
+    let .Some(r) = rule(t) else { return false }
+    for spec in r.required { need(node, spec, t, ERROR, mut out) }
+    for spec in r.recommended { need(node, spec, t, WARNING, mut out) }
+    if t == "Product" { check_offers(node, mut out) }
+    if t == "FAQPage" { check_faq(node, mut out) }
+    if t == "BreadcrumbList" { check_breadcrumbs(node, mut out) }
+    true
+}
+
+/// `.None` when `ctx` names schema.org, otherwise what is wrong with it.
+priv fn context_problem(ctx: std.json.Value) -> Option<str> {
+    if ctx.as_str() is .Some(s) {
+        let url = std.text.ascii_lower_str(s.trim())
+        let bare = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+        if bare == "https://schema.org" || bare == "http://schema.org" { return .None }
+        return .Some("unexpected @context \"${s.trim()}\": expected \"https://schema.org\"")
+    }
+    if ctx.is_array() {
+        for i in 0..ctx.len() {
+            if ctx.at_view(i) is .Some(item) && context_problem(item).is_none() { return .None }
+        }
+        return .Some("unexpected @context: none of its entries is \"https://schema.org\"")
+    }
+    if ctx.is_object() {
+        if ctx.get_view("@vocab") is .Some(vocab) && context_problem(vocab).is_none() { return .None }
+        return .Some("unexpected @context object: expected \"@vocab\": \"https://schema.org\"")
+    }
+    .Some("unexpected @context ${ctx.encode()}: expected \"https://schema.org\"")
+}
+
+priv fn check_entity(node: std.json.Value, path: str) -> Entity {
+    let findings: Vec<Finding> = []
+    let where_ = if path.is_empty() { "" } else { "$path: " }
+    if !node.is_object() {
+        add(mut findings, ERROR, "${where_}expected a JSON object")
+        return Entity { path: path.clone(), types: [], findings }
+    }
+    let types: Vec<str> = []
+    if types_of(node) is .Some(names) {
+        types = names
+        if types.is_empty() { add(mut findings, ERROR, "${where_}missing @type") }
+    } else {
+        add(mut findings, ERROR, "${where_}@type must be a string or a list of strings")
+    }
+    for t in types {
+        if !check_fields(node, t, mut findings) {
+            add(mut findings, INFO, "$t is not a type sdcheck has field rules for; only @context and @type were checked")
+        }
+    }
+    Entity { path: path.clone(), types, findings }
+}
+
+/// Checks one top-level object: a node, or a `@graph` container. `inherited` says whether an
+/// enclosing object already set a valid `@context`.
+priv fn check_top(node: std.json.Value, path: str, inherited: bool, mut block: Block) {
+    if !node.is_object() {
+        block.entities.push(check_entity(node, path))
+        return
+    }
+    let where_ = if path.is_empty() { "" } else { "$path: " }
+    let has_context = inherited
+    if node.get_view("@context") is .Some(ctx) {
+        if context_problem(ctx) is .Some(problem) {
+            add(mut block.findings, ERROR, "$where_$problem")
+        }
+        has_context = true
+    }
+    if !has_context { add(mut block.findings, ERROR, "${where_}missing @context") }
+    if node.get_view("@graph") is .Some(graph) {
+        let prefix = if path.is_empty() { "@graph" } else { "$path.@graph" }
+        if graph.is_array() {
+            if graph.len() == 0 { add(mut block.findings, ERROR, "$prefix is empty") }
+            for i in 0..graph.len() {
+                if graph.at_view(i) is .Some(item) { check_top(item, "$prefix[$i]", true, mut block) }
+            }
+        } else {
+            check_top(graph, prefix, true, mut block)
+        }
+        // A `@graph` container may also describe a node of its own.
+        if node.get_view("@type") is .Some(_) { block.entities.push(check_entity(node, path)) }
+    } else {
+        block.entities.push(check_entity(node, path))
+    }
+}
+
+/// Checks one JSON-LD block. `index` counts blocks from 1 and `line` is where the block starts
+/// in the page, so JSON syntax errors can name a page line.
+pub fn check_block(index: u64, line: u64, text: str) -> Block {
+    let block = Block { index, line, valid_json: false, findings: [], entities: [] }
+    if text.trim() == "" {
+        add(mut block.findings, ERROR, "empty JSON-LD block")
+        return block
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        bad => {
+            let at = bad.location(text)
+            let expected = if bad.expected == "str" { "a quoted string" } else { bad.expected.clone() }
+            add(mut block.findings, ERROR, "invalid JSON at line ${line + at.line - 1}, column ${at.column}: expected $expected")
+            return block
+        },
+    }
+    block.valid_json = true
+    if root.is_array() {
+        if root.len() == 0 { add(mut block.findings, ERROR, "JSON-LD block is an empty list") }
+        for i in 0..root.len() {
+            if root.at_view(i) is .Some(item) { check_top(item, "[$i]", false, mut block) }
+        }
+    } else if root.is_object() {
+        check_top(root, "", false, mut block)
+    } else {
+        add(mut block.findings, ERROR, "JSON-LD block must be an object or a list of objects")
+    }
+    block
+}
